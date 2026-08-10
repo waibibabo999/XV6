@@ -1,0 +1,6 @@
+1. usertrap
+2. 15
+3. User mode
+4. Instruction: lw a3,0(zero) ; Register: a3
+5. The kernel crashed due to a NULL pointer dereference (*(int *)0). Address 0 is unmapped in the kernel page table. Confirmed by scause = 0xd (13), which indicates a Load Page Fault.
+6. Process name: init ; PID: 1

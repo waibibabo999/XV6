@@ -105,3 +105,18 @@ sys_uptime(void)
   release(&tickslock);
   return xticks;
 }
+
+uint64
+sys_interpose(void)
+{
+  int mask;
+  struct proc* p = myproc();
+
+  // 读取第 0 个参数：掩码 mask
+  argint(0, &mask);
+  // 读取第 1 个参数：允许放行的路径 pathname
+  argstr(1, p->sandbox_path, sizeof(p->sandbox_path));
+
+  p->sandbox_mask |= mask;
+  return 0;
+}

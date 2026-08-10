@@ -101,6 +101,8 @@ extern uint64 sys_unlink(void);
 extern uint64 sys_link(void);
 extern uint64 sys_mkdir(void);
 extern uint64 sys_close(void);
+extern uint64 sys_interpose(void);
+
 
 // An array mapping syscall numbers from syscall.h
 // to the function that handles the system call.
@@ -126,22 +128,48 @@ static uint64 (*syscalls[])(void) = {
 [SYS_link]    sys_link,
 [SYS_mkdir]   sys_mkdir,
 [SYS_close]   sys_close,
+[SYS_interpose] sys_interpose,
 };
 
 void
 syscall(void)
 {
   int num;
-  struct proc *p = myproc();
+  struct proc* p = myproc();
 
   num = p->trapframe->a7;
-  if(num > 0 && num < NELEM(syscalls) && syscalls[num]) {
-    // Use num to lookup the system call function for num, call it,
-    // and store its return value in p->trapframe->a0
+  if (num > 0 && num < NELEM(syscalls) && syscalls[num]) {
+    // 检查是否被沙盒拦截
+    if ((1 << num) & p->sandbox_mask) {
+
+      // 特别检查：针对 SYS_open 或 SYS_exec，如果路径匹配白名单，则予以放行
+      if (num == SYS_open || num == SYS_exec) {
+        char path[MAXPATH];
+        // 读取该系统调用的第一个参数（路径名）
+        if (argstr(0, path, sizeof(path)) >= 0) {
+          // 如果白名单非空、不为 "-"，且请求路径与白名单完全一致
+          if (p->sandbox_path[0] != '\0' &&
+            strncmp(p->sandbox_path, "-", MAXPATH) != 0 &&
+            strncmp(path, p->sandbox_path, MAXPATH) == 0) {
+
+            // 特例放行：正常执行系统调用并返回结果
+            p->trapframe->a0 = syscalls[num]();
+            return;
+          }
+        }
+      }
+
+      // 未命中白名单：拒绝执行，返回 -1
+      p->trapframe->a0 = -1;
+      return;
+    }
+
+    // 未被拦截，正常执行
     p->trapframe->a0 = syscalls[num]();
-  } else {
+  }
+  else {
     printf("%d %s: unknown sys call %d\n",
-            p->pid, p->name, num);
+      p->pid, p->name, num);
     p->trapframe->a0 = -1;
   }
 }
