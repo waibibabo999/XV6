@@ -61,5 +61,43 @@ void
 memdump(char *fmt, char *data)
 {
   // Your code here.
+  for (char* f = fmt; *f != '\0'; f++) {
+    switch (*f) {
+    case 'i':
+      // 4 字节 32 位有符号整数（十进制）
+      printf("%d\n", *(int*)data);
+      data += 4;
+      break;
 
+    case 'p':
+      // 8 字节 64 位整数（十六进制）
+      printf("%lx\n", *(uint64*)data);
+      data += 8;
+      break;
+
+    case 'h':
+      // 2 字节 16 位整数（十进制）
+      printf("%d\n", *(short*)data);
+      data += 2;
+      break;
+
+    case 'c':
+      // 1 字节 ASCII 字符
+      printf("%c\n", *data);
+      data += 1;
+      break;
+
+    case 's':
+      // 8 字节存储的是指向 C 字符串的 64 位指针
+      printf("%s\n", *(char**)data);
+      data += 8;
+      break;
+
+    case 'S':
+      // 内存中直接存储的以 '\0' 结尾的 C 字符串
+      printf("%s\n", data);
+      data += strlen(data) + 1;
+      break;
+    }
+  }
 }
