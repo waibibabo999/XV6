@@ -140,11 +140,40 @@ walkaddr(pagetable_t pagetable, uint64 va)
   return pa;
 }
 
+void
+vmprint_rec(pagetable_t pagetable, int level, uint64 base_va)
+{
+  for (int i = 0; i < 512; i++) {
+    pte_t pte = pagetable[i];
+    if (pte & PTE_V) {
+      uint64 pa = PTE2PA(pte);
+      int shift = 12 + (2 - level) * 9;
+      uint64 va = base_va | ((uint64)i << shift);
+
+      if (level == 0) {
+        printf(" ..");
+      }
+      else if (level == 1) {
+        printf(" .. ..");
+      }
+      else if (level == 2) {
+        printf(" .. .. ..");
+      }
+
+      printf("%p: pte %p pa %p\n", (void*)va, (void*)pte, (void*)pa);
+
+      if ((pte & (PTE_R | PTE_W | PTE_X)) == 0) {
+        vmprint_rec((pagetable_t)pa, level + 1, va);
+      }
+    }
+  }
+}
 
 #if defined(LAB_PGTBL) || defined(SOL_MMAP) || defined(SOL_COW)
 void
 vmprint(pagetable_t pagetable) {
-  // your code here
+  printf("page table %p\n", (void*)pagetable);
+  vmprint_rec(pagetable, 0, 0);
 }
 #endif
 
@@ -196,6 +225,57 @@ mappages(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, int perm)
   return 0;
 }
 
+// 在 Level 1 建立 2MB 大页映射
+int
+mappages_super(pagetable_t pagetable, uint64 va, uint64 pa, int perm)
+{
+  if ((va % SUPERPGSIZE) != 0 || (pa % SUPERPGSIZE) != 0)
+    panic("mappages_super: unaligned");
+
+  pte_t* pte = &pagetable[PX(2, va)];
+  if (!(*pte & PTE_V)) {
+    pagetable_t l1 = (pagetable_t)kalloc();
+    if (l1 == 0) return -1;
+    memset(l1, 0, PGSIZE);
+    *pte = PA2PTE(l1) | PTE_V;
+  }
+
+  pagetable_t l1 = (pagetable_t)PTE2PA(*pte);
+  pte_t* l1_pte = &l1[PX(1, va)];
+  if (*l1_pte & PTE_V)
+    panic("mappages_super: remap");
+
+  *l1_pte = PA2PTE(pa) | perm | PTE_V;
+  return 0;
+}
+
+// 降级函数：将 2MB 大页拆分为 512 个 4KB 页
+void
+demote_superpage(pagetable_t pagetable, uint64 va)
+{
+  uint64 super_va = SUPERPGROUNDDOWN(va);
+  pte_t* pte = &pagetable[PX(2, super_va)];
+  if (!(*pte & PTE_V)) return;
+
+  pagetable_t l1 = (pagetable_t)PTE2PA(*pte);
+  pte_t* l1_pte = &l1[PX(1, super_va)];
+
+  if ((*l1_pte & PTE_V) && (*l1_pte & (PTE_R | PTE_W | PTE_X))) {
+    uint64 pa = PTE2PA(*l1_pte);
+    uint flags = PTE_FLAGS(*l1_pte) & ~PTE_V;
+
+    pagetable_t l0 = (pagetable_t)kalloc();
+    if (l0 == 0) panic("demote_superpage: kalloc");
+    memset(l0, 0, PGSIZE);
+
+    for (int i = 0; i < 512; i++) {
+      l0[i] = PA2PTE(pa + i * PGSIZE) | flags | PTE_V;
+    }
+
+    *l1_pte = PA2PTE(l0) | PTE_V;
+  }
+}
+
 // create an empty user page table.
 // returns 0 if out of memory.
 pagetable_t
@@ -216,25 +296,49 @@ void
 uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
 {
   uint64 a;
-  pte_t *pte;
-  int sz = PGSIZE;
+  pte_t* pte;
 
-  if((va % PGSIZE) != 0)
+  if ((va % PGSIZE) != 0)
     panic("uvmunmap: not aligned");
 
-  for(a = va; a < va + npages*PGSIZE; a += sz){
-    if((pte = walk(pagetable, a, 0)) == 0) // leaf page table entry allocated?
+  for (a = va; a < va + npages * PGSIZE; ) {
+    // 检查 L2 页表对应位置
+    pte = &pagetable[PX(2, a)];
+    if (*pte & PTE_V) {
+      pagetable_t l1 = (pagetable_t)PTE2PA(*pte);
+      pte_t* l1_pte = &l1[PX(1, a)];
+
+      // 判断 L1 页表项是否是大页（含有 R/W/X 权限标志）
+      if ((*l1_pte & PTE_V) && (*l1_pte & (PTE_R | PTE_W | PTE_X))) {
+        // 如果解除映射的区间覆盖了整个 2MB 大页
+        if ((a % SUPERPGSIZE == 0) && (va + npages * PGSIZE - a >= SUPERPGSIZE)) {
+          uint64 pa = PTE2PA(*l1_pte);
+          *l1_pte = 0;
+          if (do_free) {
+            superfree((void*)pa);
+          }
+          a += SUPERPGSIZE;
+          continue;
+        }
+        else {
+          // 如果只解除大页的一部分，先降级为 512 个 4KB 页
+          demote_superpage(pagetable, a);
+        }
+      }
+    }
+
+    // 处理普通的 4KB 页
+    pte = walk(pagetable, a, 0);
+    if (pte == 0 || (*pte & PTE_V) == 0) {
+      a += PGSIZE;
       continue;
-    if((*pte & PTE_V) == 0)  // has physical page been allocated?
-      continue;
-    sz = PGSIZE;
-    if(PTE_FLAGS(*pte) == PTE_V)
-      panic("uvmunmap: not a leaf");
-    if(do_free){
+    }
+    if (do_free) {
       uint64 pa = PTE2PA(*pte);
       kfree((void*)pa);
     }
     *pte = 0;
+    a += PGSIZE;
   }
 }
 
@@ -244,29 +348,43 @@ uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
 uint64
 uvmalloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz, int xperm)
 {
-  char *mem;
+  char* mem;
   uint64 a;
-  int sz;
 
-  if(newsz < oldsz)
+  if (newsz < oldsz)
     return oldsz;
 
   oldsz = PGROUNDUP(oldsz);
-  for(a = oldsz; a < newsz; a += sz){
-    sz = PGSIZE;
+  for (a = oldsz; a < newsz; ) {
+    // 判断是否可以使用 2MB 大页：
+    // 1. 地址 2MB 对齐
+    // 2. 剩余大小至少有 2MB
+    if ((a % SUPERPGSIZE == 0) && (newsz - a >= SUPERPGSIZE)) {
+      mem = superalloc();
+      if (mem != 0) {
+        if (mappages_super(pagetable, a, (uint64)mem, PTE_R | PTE_U | xperm) == 0) {
+          a += SUPERPGSIZE;
+          continue;
+        }
+        superfree(mem);
+      }
+    }
+
+    // 不满足大页条件或大页分配失败时，回退到普通的 4KB 页分配
     mem = kalloc();
-    if(mem == 0){
+    if (mem == 0) {
       uvmdealloc(pagetable, a, oldsz);
       return 0;
     }
 #ifndef LAB_SYSCALL
-    memset(mem, 0, sz);
- #endif
-    if(mappages(pagetable, a, sz, (uint64)mem, PTE_R|PTE_U|xperm) != 0){
+    memset(mem, 0, PGSIZE);
+#endif
+    if (mappages(pagetable, a, PGSIZE, (uint64)mem, PTE_R | PTE_U | xperm) != 0) {
       kfree(mem);
       uvmdealloc(pagetable, a, oldsz);
       return 0;
     }
+    a += PGSIZE;
   }
   return newsz;
 }
@@ -329,32 +447,53 @@ uvmfree(pagetable_t pagetable, uint64 sz)
 int
 uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
 {
-  pte_t *pte;
+  pte_t* pte;
   uint64 pa, i;
   uint flags;
-  char *mem;
-  int szinc = PGSIZE;
+  char* mem;
 
-  for(i = 0; i < sz; i += szinc){
-    if((pte = walk(old, i, 0)) == 0)
-      continue;
-    if((*pte & PTE_V) == 0) {
+  for (i = 0; i < sz; ) {
+    // 判断旧页表在 Level 1 是否是大页
+    pte = &old[PX(2, i)];
+    if (*pte & PTE_V) {
+      pagetable_t l1 = (pagetable_t)PTE2PA(*pte);
+      pte_t* l1_pte = &l1[PX(1, i)];
+      if ((*l1_pte & PTE_V) && (*l1_pte & (PTE_R | PTE_W | PTE_X))) {
+        pa = PTE2PA(*l1_pte);
+        flags = PTE_FLAGS(*l1_pte) & ~PTE_V;
+
+        // 分配物理大页并复制 2MB 数据
+        if ((mem = superalloc()) == 0)
+          goto err;
+        memmove(mem, (char*)pa, SUPERPGSIZE);
+        if (mappages_super(new, i, (uint64)mem, flags) != 0) {
+          superfree(mem);
+          goto err;
+        }
+        i += SUPERPGSIZE;
+        continue;
+      }
+    }
+
+    // 复制普通的 4KB 页
+    if ((pte = walk(old, i, 0)) == 0 || (*pte & PTE_V) == 0) {
+      i += PGSIZE;
       continue;
     }
-    szinc = PGSIZE;
     pa = PTE2PA(*pte);
-    flags = PTE_FLAGS(*pte);
-    if((mem = kalloc()) == 0)
+    flags = PTE_FLAGS(*pte) & ~PTE_V;
+    if ((mem = kalloc()) == 0)
       goto err;
     memmove(mem, (char*)pa, PGSIZE);
-    if(mappages(new, i, PGSIZE, (uint64)mem, flags) != 0){
+    if (mappages(new, i, PGSIZE, (uint64)mem, flags) != 0) {
       kfree(mem);
       goto err;
     }
+    i += PGSIZE;
   }
   return 0;
 
- err:
+err:
   uvmunmap(new, 0, i / PGSIZE, 1);
   return -1;
 }
@@ -537,3 +676,4 @@ pgpte(pagetable_t pagetable, uint64 va) {
   return walk(pagetable, va, 0);
 }
 #endif
+

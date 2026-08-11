@@ -23,11 +23,66 @@ struct {
   struct run *freelist;
 } kmem;
 
+#define NSUPERPG 16 
+
+struct {
+  struct spinlock lock;
+  struct run* freelist;
+} supermem;
+
+void
+superinit(void)
+{
+  initlock(&supermem.lock, "supermem");
+  supermem.freelist = 0;
+}
+
+void
+superfree(void* pa)
+{
+  struct run* r;
+
+  if (((uint64)pa % SUPERPGSIZE) != 0 || (char*)pa < end || (uint64)pa >= PHYSTOP)
+    panic("superfree");
+
+  r = (struct run*)pa;
+  acquire(&supermem.lock);
+  r->next = supermem.freelist;
+  supermem.freelist = r;
+  release(&supermem.lock);
+}
+
+void*
+superalloc(void)
+{
+  struct run* r;
+
+  acquire(&supermem.lock);
+  r = supermem.freelist;
+  if (r)
+    supermem.freelist = r->next;
+  release(&supermem.lock);
+
+  if (r)
+    memset((char*)r, 0, SUPERPGSIZE);
+
+  return (void*)r;
+}
+
+
 void
 kinit()
 {
   initlock(&kmem.lock, "kmem");
-  freerange(end, (void*)PHYSTOP);
+  superinit(); 
+
+  uint64 p = SUPERPGROUNDDOWN(PHYSTOP - NSUPERPG * SUPERPGSIZE);
+
+  for (uint64 a = p; a + SUPERPGSIZE <= PHYSTOP; a += SUPERPGSIZE) {
+    superfree((void*)a);
+  }
+
+  freerange(end, (void*)p);
 }
 
 void
