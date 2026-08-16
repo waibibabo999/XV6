@@ -68,6 +68,8 @@ sys_pause(void)
   int n;
   uint ticks0;
 
+  backtrace();
+
   argint(0, &n);
   if(n < 0)
     n = 0;
@@ -105,3 +107,39 @@ sys_uptime(void)
   release(&tickslock);
   return xticks;
 }
+
+uint64
+sys_sigalarm(void)
+{
+  int interval;
+  uint64 handler;
+
+  // 获取参数：第一个整数参数，第二个地址（函数指针）参数
+  argint(0, &interval);
+  argaddr(1, &handler);
+
+  struct proc* p = myproc();
+  p->alarm_interval = interval;
+  p->alarm_handler = handler;
+  p->alarm_ticks = 0;
+
+  return 0;
+}
+
+uint64
+sys_sigreturn(void)
+{
+  struct proc* p = myproc();
+
+  // 1. 恢复原先保存的 trapframe 寄存器状态
+  *p->trapframe = p->alarm_trapframe;
+
+  // 2. 解除执行标记，允许下一次 alarm 触发
+  p->alarm_executing = 0;
+
+  // 3. 返回恢复后的 a0 值
+  // 注意：内核 syscall() 执行完毕后会把返回值写入 p->trapframe->a0。
+  // 此处返回恢复后的 a0，可以防止恢复出来的 a0 被 syscall 的默认返回值 0 覆盖掉！
+  return p->trapframe->a0;
+}
+

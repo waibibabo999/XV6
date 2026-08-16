@@ -81,8 +81,25 @@ usertrap(void)
     kexit(-1);
 
   // give up the CPU if this is a timer interrupt.
-  if(which_dev == 2)
+  if (which_dev == 2) {
+    if (p->alarm_interval > 0) {
+      p->alarm_ticks++;
+
+      // 当已过去的 ticks 达到设定的间隔，且当前没有在执行 alarm handler 时触发
+      if (p->alarm_ticks >= p->alarm_interval && p->alarm_executing == 0) {
+        p->alarm_ticks = 0;
+        p->alarm_executing = 1; // 标记正在执行，防止 handler 再次抢占自身
+
+        // 备份当前的整个 trapframe（包含所有通用寄存器和 epc）
+        p->alarm_trapframe = *p->trapframe;
+
+        // 修改 epc 为 alarm handler 函数的入口地址
+        // 这样从 trap 返回用户态时，CPU 会直接跳转到 handler 执行
+        p->trapframe->epc = p->alarm_handler;
+      }
+    }
     yield();
+  }
 
   prepare_return();
 

@@ -91,6 +91,11 @@ struct proc {
   int killed;                  // If non-zero, have been killed
   int xstate;                  // Exit status to be returned to parent's wait
   int pid;                     // Process ID
+  int alarm_interval;          // 触发 Alarm 的间隔 ticks (0 表示禁用)
+  uint64 alarm_handler;        // 用户处理函数指针
+  int alarm_ticks;             // 距离上次触发后已累计的 ticks 数
+  int alarm_executing;         // 是否正在执行 handler (防止重入)
+  struct trapframe alarm_trapframe; // 保存进入 handler 之前的 trapframe 副本
 
   // wait_lock must be held when using this:
   struct proc *parent;         // Parent process
