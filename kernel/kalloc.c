@@ -23,12 +23,42 @@ struct {
   struct run *freelist;
 } kmem;
 
+struct spinlock kmem_ref_lock;       // 保护引用计数数组的锁
+int page_ref[PHYSTOP / PGSIZE];      // 物理页引用计数数组
+
 void
 kinit()
 {
   initlock(&kmem.lock, "kmem");
+  initlock(&kmem_ref_lock, "kmem_ref");
   freerange(end, (void*)PHYSTOP);
 }
+
+
+// 增加物理页引用计数
+void
+inc_ref(void* pa)
+{
+  if ((uint64)pa < (uint64)end || (uint64)pa >= PHYSTOP)
+    return; // 过滤非法物理地址
+  acquire(&kmem_ref_lock);
+  page_ref[(uint64)pa / PGSIZE]++;
+  release(&kmem_ref_lock);
+}
+
+// 获取物理页引用计数
+int
+get_ref(void* pa)
+{
+  if ((uint64)pa < (uint64)end || (uint64)pa >= PHYSTOP)
+    return 0; // 过滤非法物理地址
+  acquire(&kmem_ref_lock);
+  int count = page_ref[(uint64)pa / PGSIZE];
+  release(&kmem_ref_lock);
+  return count;
+}
+
+
 
 void
 freerange(void *pa_start, void *pa_end)
@@ -50,6 +80,15 @@ kfree(void *pa)
 
   if(((uint64)pa % PGSIZE) != 0 || (char*)pa < end || (uint64)pa >= PHYSTOP)
     panic("kfree");
+
+  acquire(&kmem_ref_lock);
+  if (page_ref[(uint64)pa / PGSIZE] > 1) {
+    page_ref[(uint64)pa / PGSIZE]--;
+    release(&kmem_ref_lock);
+    return; // 还有其他进程在使用，不真正释放
+  }
+  page_ref[(uint64)pa / PGSIZE] = 0;
+  release(&kmem_ref_lock);
 
   // Fill with junk to catch dangling refs.
   memset(pa, 1, PGSIZE);
@@ -76,7 +115,11 @@ kalloc(void)
     kmem.freelist = r->next;
   release(&kmem.lock);
 
-  if(r)
-    memset((char*)r, 5, PGSIZE); // fill with junk
+  if (r) {
+    memset((char*)r, 5, PGSIZE);
+    acquire(&kmem_ref_lock);
+    page_ref[(uint64)r / PGSIZE] = 1; // 初始引用计数为 1
+    release(&kmem_ref_lock);
+  }
   return (void*)r;
 }

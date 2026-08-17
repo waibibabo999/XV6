@@ -66,12 +66,28 @@ usertrap(void)
     intr_on();
 
     syscall();
-  } else if((which_dev = devintr()) != 0){
+  } 
+  else if((which_dev = devintr()) != 0){
     // ok
-  } else if((r_scause() == 15 || r_scause() == 13) &&
-            vmfault(p->pagetable, r_stval(), (r_scause() == 13)? 1 : 0) != 0) {
-    // page fault on lazily-allocated page
-  } else {
+  } 
+  else if (r_scause() == 15 || r_scause() == 13) {
+    uint64 va = r_stval();
+    pte_t* pte;
+
+    // 1. 如果是写缺页，且属于有效的 COW 页面，优先执行写时复制
+    if (r_scause() == 15 && va < p->sz &&
+      (pte = walk(p->pagetable, va, 0)) != 0 &&
+      (*pte & PTE_V) && (*pte & PTE_COW)) {
+      if (cow_alloc(p->pagetable, va) < 0) {
+        setkilled(p);
+      }
+    }
+    // 2. 否则交给懒加载逻辑（vmfault）处理
+    else if (vmfault(p->pagetable, va, (r_scause() == 13) ? 1 : 0) == 0) {
+      setkilled(p);
+    }
+  }
+  else {
     printf("usertrap(): unexpected scause 0x%lx pid=%d\n", r_scause(), p->pid);
     printf("            sepc=0x%lx stval=0x%lx\n", r_sepc(), r_stval());
     setkilled(p);
