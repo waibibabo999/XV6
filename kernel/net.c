@@ -10,6 +10,9 @@
 #include "file.h"
 #include "net.h"
 
+
+#define MAX_PORTS 16
+#define MAX_PKTS 16
 // xv6's ethernet and IP addresses
 static uint8 local_mac[ETHADDR_LEN] = { 0x52, 0x54, 0x00, 0x12, 0x34, 0x56 };
 static uint32 local_ip = MAKE_IP_ADDR(10, 0, 2, 15);
@@ -19,10 +22,32 @@ static uint8 host_mac[ETHADDR_LEN] = { 0x52, 0x55, 0x0a, 0x00, 0x02, 0x02 };
 
 static struct spinlock netlock;
 
+struct pkt {
+  char* buf;
+  int len;
+};
+
+struct sock {
+  struct spinlock lock;
+  int used;
+  uint16 port;               // 绑定的 UDP 端口
+  struct pkt pkts[MAX_PKTS]; // 包队列
+  int head;                  // 队列头
+  int tail;                  // 队列尾
+  int count;                 // 当前队列数据包数量
+};
+
+static struct sock sockets[MAX_PORTS];
+
 void
 netinit(void)
 {
   initlock(&netlock, "netlock");
+
+  for (int i = 0; i < MAX_PORTS; i++) {
+    initlock(&sockets[i].lock, "sock_lock");
+    sockets[i].used = 0;
+  }
 }
 
 
@@ -37,7 +62,33 @@ sys_bind(void)
   //
   // Your code here.
   //
+  int port;
+  argint(0, &port);
 
+  acquire(&netlock);
+
+  // 检查端口是否已被绑定
+  for (int i = 0; i < MAX_PORTS; i++) {
+    if (sockets[i].used && sockets[i].port == (uint16)port) {
+      release(&netlock);
+      return -1;
+    }
+  }
+
+  // 分配一个可用槽位
+  for (int i = 0; i < MAX_PORTS; i++) {
+    if (!sockets[i].used) {
+      sockets[i].used = 1;
+      sockets[i].port = (uint16)port;
+      sockets[i].head = 0;
+      sockets[i].tail = 0;
+      sockets[i].count = 0;
+      release(&netlock);
+      return 0;
+    }
+  }
+
+  release(&netlock);
   return -1;
 }
 
@@ -53,6 +104,26 @@ sys_unbind(void)
   // Optional: Your code here.
   //
 
+  int port;
+  argint(0, &port);
+
+  acquire(&netlock);
+  for (int i = 0; i < MAX_PORTS; i++) {
+    if (sockets[i].used && sockets[i].port == (uint16)port) {
+      acquire(&sockets[i].lock);
+      sockets[i].used = 0;
+      // 释放队列中未接收的包
+      while (sockets[i].count > 0) {
+        kfree(sockets[i].pkts[sockets[i].head].buf);
+        sockets[i].head = (sockets[i].head + 1) % MAX_PKTS;
+        sockets[i].count--;
+      }
+      release(&sockets[i].lock);
+      release(&netlock);
+      return 0;
+    }
+  }
+  release(&netlock);
   return 0;
 }
 
@@ -77,7 +148,73 @@ sys_recv(void)
   //
   // Your code here.
   //
-  return -1;
+  int dport, maxlen;
+  uint64 src_addr, sport_addr, buf_addr;
+
+  argint(0, &dport);
+  argaddr(1, &src_addr);
+  argaddr(2, &sport_addr);
+  argaddr(3, &buf_addr);
+  argint(4, &maxlen);
+
+  struct sock* si = 0;
+
+  acquire(&netlock);
+  for (int i = 0; i < MAX_PORTS; i++) {
+    if (sockets[i].used && sockets[i].port == (uint16)dport) {
+      si = &sockets[i];
+      break;
+    }
+  }
+  release(&netlock);
+
+  if (!si)
+    return -1; // 端口未绑定
+
+  acquire(&si->lock);
+  // 队列为空时等待包到达
+  while (si->count == 0) {
+    sleep(si, &si->lock);
+  }
+
+  // 出队数据包
+  char* packet_buf = si->pkts[si->head].buf;
+  si->head = (si->head + 1) % MAX_PKTS;
+  si->count--;
+
+  release(&si->lock);
+
+  // 解析以太网头、IP 头和 UDP 头
+  struct eth* eth = (struct eth*)packet_buf;
+  struct ip* ip = (struct ip*)(eth + 1);
+  struct udp* udp = (struct udp*)(ip + 1);
+
+  // 转化为主机字节序 (Host Byte Order)
+  uint32 src_ip = ntohl(ip->ip_src);
+  uint16 src_port = ntohs(udp->sport);
+  uint16 ulen = ntohs(udp->ulen);
+  int payload_len = ulen - sizeof(struct udp);
+
+  if (payload_len < 0) {
+    kfree(packet_buf);
+    return -1;
+  }
+
+  char* payload = (char*)(udp + 1);
+  int copy_len = payload_len < maxlen ? payload_len : maxlen;
+
+  struct proc* p = myproc();
+
+  // 复制源 IP、源端口以及有效载荷 (payload) 到用户空间
+  if (copyout(p->pagetable, src_addr, (char*)&src_ip, sizeof(src_ip)) < 0 ||
+    copyout(p->pagetable, sport_addr, (char*)&src_port, sizeof(src_port)) < 0 ||
+    copyout(p->pagetable, buf_addr, payload, copy_len) < 0) {
+    kfree(packet_buf);
+    return -1;
+  }
+
+  kfree(packet_buf); // 处理完毕，释放内核分配的内存页
+  return copy_len;
 }
 
 // This code is lifted from FreeBSD's ping.c, and is copyright by the Regents
@@ -191,6 +328,56 @@ ip_rx(char *buf, int len)
   //
   // Your code here.
   //
+  if (len < sizeof(struct eth) + sizeof(struct ip) + sizeof(struct udp)) {
+    kfree(buf);
+    return;
+  }
+
+  struct eth* eth = (struct eth*)buf;
+  struct ip* ip = (struct ip*)(eth + 1);
+
+  // 只处理 UDP 包
+  if (ip->ip_p != IPPROTO_UDP) {
+    kfree(buf);
+    return;
+  }
+
+  struct udp* udp = (struct udp*)(ip + 1);
+  uint16 dport = ntohs(udp->dport);
+
+  struct sock* si = 0;
+
+  acquire(&netlock);
+  for (int i = 0; i < MAX_PORTS; i++) {
+    if (sockets[i].used && sockets[i].port == dport) {
+      si = &sockets[i];
+      break;
+    }
+  }
+  release(&netlock);
+
+  // 若端口未绑定，直接丢弃
+  if (!si) {
+    kfree(buf);
+    return;
+  }
+
+  acquire(&si->lock);
+  // 队列已满 16 个包（防止滥用/内存耗尽），直接丢弃
+  if (si->count >= MAX_PKTS) {
+    release(&si->lock);
+    kfree(buf);
+    return;
+  }
+
+  // 存入队列
+  si->pkts[si->tail].buf = buf;
+  si->pkts[si->tail].len = len;
+  si->tail = (si->tail + 1) % MAX_PKTS;
+  si->count++;
+
+  wakeup(si); // 唤醒在 sys_recv 中 sleep 的进程
+  release(&si->lock);
   
 }
 
