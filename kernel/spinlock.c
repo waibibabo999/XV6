@@ -124,14 +124,24 @@ release(struct spinlock *lk)
 static void
 read_acquire_inner(struct rwspinlock *rwlk)
 {
-  // Replace this with your implementation.
-  acquire(&rwlk->l);
+  while (1) {
+    acquire(&rwlk->l);
+    // 只有在没有写者持有，且没有写者在排队时，读者才能获准获取锁
+    if (rwlk->writing == 0 && rwlk->writers_waiting == 0) {
+      rwlk->read_count++;
+      release(&rwlk->l);
+      break;
+    }
+    release(&rwlk->l);
+  }
 }
 
 static void
 read_release_inner(struct rwspinlock *rwlk)
 {
   // Replace this with your implementation.
+  acquire(&rwlk->l);
+  rwlk->read_count--;
   release(&rwlk->l);
 }
 
@@ -140,12 +150,26 @@ write_acquire_inner(struct rwspinlock *rwlk)
 {
   // Replace this with your implementation.
   acquire(&rwlk->l);
+  rwlk->writers_waiting++;
+
+  // 自旋等待，直到没有写者持有且没有读者在使用
+  while (rwlk->writing || rwlk->read_count > 0) {
+    release(&rwlk->l);
+    acquire(&rwlk->l);
+  }
+
+  // 成功获得写锁
+  rwlk->writers_waiting--;
+  rwlk->writing = 1;
+  release(&rwlk->l);
 }
 
 static void
 write_release_inner(struct rwspinlock *rwlk)
 {
   // Replace this with your implementation.
+  acquire(&rwlk->l);
+  rwlk->writing = 0;
   release(&rwlk->l);
 }
 
@@ -182,6 +206,9 @@ initrwlock(struct rwspinlock *rwlk)
 {
   // Replace this with your implementation.
   initlock(&rwlk->l, "rwlk");
+  rwlk->read_count = 0;
+  rwlk->writing = 0;
+  rwlk->writers_waiting = 0;
 }
 
 // Test rwspinlock implementation.
