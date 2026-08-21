@@ -1,3 +1,14 @@
+#define NVMA 16
+
+struct vma {
+  int used;           // 是否占用
+  uint64 addr;        // 映射的起始虚拟地址
+  uint len;           // 映射长度
+  int prot;           // 读写权限 (PROT_READ / PROT_WRITE)
+  int flags;          // 标志 (MAP_SHARED / MAP_PRIVATE)
+  struct file* f;     // 对应的文件结构体指针
+  uint offset;        // 文件偏移量
+};
 // Saved registers for kernel context switches.
 struct context {
   uint64 ra;
@@ -104,4 +115,6 @@ struct proc {
   struct file *ofile[NOFILE];  // Open files
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
+  struct vma vma[NVMA];
+  uint64 mmap_top;             // 下一个 mmap 区域的顶部（自高向低分配）
 };

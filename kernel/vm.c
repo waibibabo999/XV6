@@ -5,8 +5,11 @@
 #include "riscv.h"
 #include "defs.h"
 #include "spinlock.h"
+#include "sleeplock.h"
 #include "proc.h"
 #include "fs.h"
+#include "file.h"
+#include "fcntl.h"
 
 /*
  * the kernel's page table.
@@ -446,7 +449,8 @@ copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
 }
 
 // allocate and map user memory if process is referencing a page
-// that was lazily allocated in sys_sbrk().
+// that was lazily allocated in sys_sbrk(), or an mmap-ed page that
+// has not been loaded from its file yet.
 // returns 0 if va is invalid or already mapped, or if
 // out of physical memory, and physical address if successful.
 uint64
@@ -455,12 +459,49 @@ vmfault(pagetable_t pagetable, uint64 va, int read)
   uint64 mem;
   struct proc *p = myproc();
 
-  if (va >= p->sz)
+  if (va >= MAXVA)
     return 0;
   va = PGROUNDDOWN(va);
   if(ismapped(pagetable, va)) {
     return 0;
   }
+
+  // 检查是否是 mmap 区域内的缺页：按需从文件读入一页。
+  for (int i = 0; i < NVMA; i++) {
+    struct vma *v = &p->vma[i];
+    if (v->used && va >= v->addr && va < v->addr + v->len) {
+      // 对只读映射做写访问，直接判失败（trap 会杀掉进程）
+      if (!read && !(v->prot & PROT_WRITE))
+        return 0;
+
+      mem = (uint64) kalloc();
+      if (mem == 0)
+        return 0;
+      memset((void *) mem, 0, PGSIZE);
+
+      // 从文件读入本页；不足一页或超出文件末尾的部分保持为 0。
+      ilock(v->f->ip);
+      readi(v->f->ip, 0, mem, va - v->addr + v->offset, PGSIZE);
+      iunlock(v->f->ip);
+
+      int perm = PTE_U;
+      if (v->prot & PROT_READ)
+        perm |= PTE_R;
+      if (v->prot & PROT_WRITE)
+        perm |= PTE_W;
+      if (mappages(pagetable, va, PGSIZE, mem, perm) != 0) {
+        kfree((void *) mem);
+        return 0;
+      }
+      return mem;
+    }
+  }
+
+  // 不属于任何 mmap 区域：只允许给 p->sz 之下的惰性 sbrk 内存
+  // 分配零页。mmap 区域都在 p->sz 之上，munmap 释放后的空洞
+  // 因 va >= p->sz 而保持无效，访问会被杀掉。
+  if (va >= p->sz)
+    return 0;
   mem = (uint64) kalloc();
   if(mem == 0)
     return 0;

@@ -503,3 +503,131 @@ sys_pipe(void)
   }
   return 0;
 }
+
+uint64
+sys_mmap(void)
+{
+  uint64 addr;
+  int len, prot, flags, fd, offset;
+  struct file* f;
+
+  // 获取系统调用参数
+  argaddr(0, &addr);
+  argint(1, &len);
+  argint(2, &prot);
+  argint(3, &flags);
+  if (argfd(4, &fd, &f) < 0) { // argfd 返回 int，可以保留判断
+    return -1;
+  }
+  argint(5, &offset);
+
+  // 权限检查：只读文件试图申请 MAP_SHARED 且含 PROT_WRITE，则直接失败
+  if (!f->writable && (prot & PROT_WRITE) && (flags & MAP_SHARED))
+    return -1;
+
+  struct proc* p = myproc();
+  struct vma* v = 0;
+
+  // 寻找空的 VMA 槽位
+  for (int i = 0; i < NVMA; i++) {
+    if (!p->vma[i].used) {
+      v = &p->vma[i];
+      break;
+    }
+  }
+  if (!v) return -1; // 槽位不够
+
+  // 从用户地址空间顶部（trapframe 之下）向下分配，不动 p->sz。
+  // 这样 mmap 区域都位于 p->sz 之上，munmap 释放后产生的空洞
+  // 不会被 vmfault() 误当作 sbrk 的惰性内存再次分配。
+  if (len <= 0)
+    return -1;
+  uint64 maplen = PGROUNDUP(len);
+  if (maplen > p->mmap_top || p->mmap_top - maplen < PGROUNDUP(p->sz))
+    return -1;
+
+  v->used = 1;
+  v->addr = p->mmap_top - maplen;
+  v->len = maplen;
+  v->prot = prot;
+  v->flags = flags;
+  v->f = f;
+  v->offset = offset;
+
+  p->mmap_top = v->addr;
+  // 增加文件引用计数，防止外部 close(fd) 导致结构被释放
+  filedup(f);
+
+  return v->addr;
+}
+
+uint64
+sys_munmap(void)
+{
+  uint64 addr;
+  int len;
+
+  argaddr(0, &addr);
+  argint(1, &len);
+
+  struct proc* p = myproc();
+  struct vma* v = 0;
+
+  for (int i = 0; i < NVMA; i++) {
+    if (p->vma[i].used && addr >= p->vma[i].addr && addr < p->vma[i].addr + p->vma[i].len) {
+      v = &p->vma[i];
+      break;
+    }
+  }
+  if (!v) return -1;
+
+  // 逐页检查并解映射
+  for (uint64 a = addr; a < addr + len; a += PGSIZE) {
+    pte_t* pte = walk(p->pagetable, a, 0);
+    if (pte && (*pte & PTE_V)) {
+      if (v->flags & MAP_SHARED) {
+        uint page_off = a - v->addr + v->offset;
+
+        // 1. 计算当前页实际需要写回的字节数（处理边界截断）
+        uint write_sz = PGSIZE;
+        if (a + PGSIZE > v->addr + v->len) {
+          write_sz = (v->addr + v->len) - a;
+        }
+
+        // 2. 写入文件：user_src 设为 1，直接传入用户虚拟地址 a
+        begin_op();
+        ilock(v->f->ip);
+        // 不要写过文件末尾：映射可能比文件长，
+        // 超出文件的部分是零填充，写回会把文件撑大。
+        if (page_off >= v->f->ip->size)
+          write_sz = 0;
+        else if (page_off + write_sz > v->f->ip->size)
+          write_sz = v->f->ip->size - page_off;
+        if (write_sz > 0)
+          writei(v->f->ip, 1, a, page_off, write_sz);
+        iunlock(v->f->ip);
+        end_op();
+      }
+      // 取消页表映射并释放物理内存
+      uvmunmap(p->pagetable, a, 1, 1);
+    }
+  }
+
+  // 调整 VMA 范围（支持从头部或尾部释放）
+  if (addr == v->addr) {
+    v->addr += len;
+    v->offset += len;
+    v->len -= len;
+  }
+  else if (addr + len == v->addr + v->len) {
+    v->len -= len;
+  }
+
+  // 若该区域已全部解除映射，释放 VMA 槽位并关闭文件引用
+  if (v->len == 0) {
+    fileclose(v->f);
+    v->used = 0;
+  }
+
+  return 0;
+}

@@ -5,6 +5,10 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
+#include "fcntl.h"
+#include "sleeplock.h" 
+#include "fs.h"
+#include "file.h"
 
 struct cpu cpus[NCPU];
 
@@ -146,6 +150,12 @@ found:
   p->context.ra = (uint64)forkret;
   p->context.sp = p->kstack + PGSIZE;
 
+  for (int i = 0; i < NVMA; i++) {
+    p->vma[i].used = 0;
+  }
+  // mmap 区域从用户地址空间顶部（trapframe 之下）开始向下分配
+  p->mmap_top = MAXVA - 2 * PGSIZE;
+
   return p;
 }
 
@@ -285,6 +295,16 @@ kfork(void)
       np->ofile[i] = filedup(p->ofile[i]);
   np->cwd = idup(p->cwd);
 
+  // 复制父进程的 VMA 并增加对应的文件引用计数
+  for (i = 0; i < NVMA; i++) {
+    if (p->vma[i].used) {
+      np->vma[i] = p->vma[i];
+      filedup(p->vma[i].f);
+    }
+  }
+  np->mmap_top = p->mmap_top;
+
+
   safestrcpy(np->name, p->name, sizeof(p->name));
 
   pid = np->pid;
@@ -334,6 +354,42 @@ kexit(int status)
       struct file *f = p->ofile[fd];
       fileclose(f);
       p->ofile[fd] = 0;
+    }
+  }
+
+  for (int i = 0; i < NVMA; i++) {
+    if (p->vma[i].used) {
+      struct vma* v = &p->vma[i];
+      for (uint64 a = v->addr; a < v->addr + v->len; a += PGSIZE) {
+        pte_t* pte = walk(p->pagetable, a, 0);
+        if (pte && (*pte & PTE_V) && (v->flags & MAP_SHARED) && (*pte & PTE_D)) {
+          uint page_off = a - v->addr + v->offset;
+          uint64 pa = PTE2PA(*pte);
+
+          // 只写回本页在映射范围内、且不超出文件大小的部分，
+          // 否则会把映射中超出文件的零填充写回，撑大文件。
+          uint write_sz = PGSIZE;
+          if (a + PGSIZE > v->addr + v->len)
+            write_sz = (v->addr + v->len) - a;
+          if (page_off >= v->f->ip->size)
+            write_sz = 0;
+          else if (page_off + write_sz > v->f->ip->size)
+            write_sz = v->f->ip->size - page_off;
+
+          if (write_sz > 0) {
+            begin_op();
+            ilock(v->f->ip);
+            writei(v->f->ip, 0, pa, page_off, write_sz);
+            iunlock(v->f->ip);
+            end_op();
+          }
+        }
+        if (pte && (*pte & PTE_V)) {
+          uvmunmap(p->pagetable, a, 1, 1);
+        }
+      }
+      fileclose(v->f);
+      v->used = 0;
     }
   }
 

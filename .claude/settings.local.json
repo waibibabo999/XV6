@@ -1,0 +1,7 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(git -C /d/os_lab/xv6-labs-2025 diff)"
+    ]
+  }
+}
